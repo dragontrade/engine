@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/dragon-icc"]
+
+# debug info kept in release so `cargo asm` / perf can symbolize the hot path
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = true
+
+# concurrency tests are meaningless at opt-level 0 — torn reads and fence
+# bugs only surface once the optimizer is allowed to reorder
+[profile.test]
+opt-level = 2

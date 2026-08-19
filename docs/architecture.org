@@ -1,0 +1,772 @@
+#+TITLE: Dragon — architecture for a Mantra-class trading engine, but faster
+#+AUTHOR: Julian (raventid) & Claude
+#+DATE: 2026-07-08
+#+OPTIONS: toc:t num:t
+#+STARTUP: overview
+
+Codename: *Dragon*. Crate prefix =dragon-= assumed below.
+
+* Why this document
+:PROPERTIES:
+:CUSTOM_ID: why
+:END:
+
+Louis Ponet's [[https://louisponet.github.io/blog][blog]] documents *Mantra*,
+his closed-source Rust HFT engine for crypto markets, through four posts:
+the system overview, two deep dives on the seqlock-based inter-core
+communication (ICC) layer, and one on per-message telemetry. This document
+
+1. distills Mantra's design from those posts,
+2. assesses which of its ideas are state of the art in 2026 and which are not
+   (the "is this bleeding edge?" question), and
+3. proposes the architecture of a similar engine — same spirit, same
+   software-only constraints — engineered to be measurably faster.
+
+Scope decisions taken up front: the proposed engine targets *Rust* and the
+*software-only tier* — commodity Linux x86 box, standard kernel networking,
+pinned cores, lock-free ICC. Kernel-bypass NICs and FPGAs are out of scope
+for the design (they appear only in the state-of-the-art assessment).
+Development on macOS/arm64 is fine; performance targets are stated for
+Linux/x86.
+
+* Mantra in a nutshell
+:PROPERTIES:
+:CUSTOM_ID: mantra
+:END:
+
+Everything in this section is sourced from the blog posts:
+[[https://louisponet.github.io/blog/posts/hello-world/][Hello World]] (system design), [[https://louisponet.github.io/blog/posts/icc-1-seqlock/][ICC Pt 1: Seqlock]], [[https://louisponet.github.io/blog/posts/icc-2-queues-vectors/][ICC Pt 2: Queues and
+SeqLock Vectors]], and [[https://louisponet.github.io/blog/posts/message-tracking/][Automatic Message Tracking and Timing]].
+
+** Topology
+
+Pinned-core =Actors= (no async anywhere) connected by two kinds of
+seqlock-based shared-memory structures:
+
+#+begin_example
+  WS feeds (5 crypto exchanges, 169 conns, 5764 instruments)
+      │ L2Update / TradeUpdate broadcast Queues
+      ▼
+  TradeModels ──ideal positions──▶ SeqlockVectors (latest-value store)
+                                        │
+                                        ▼
+                                    Overseer ── reconciles ideal vs live
+                                        │       orders + balances
+                                        ▼ OrderRequest Queue
+                                  AccountHandlers ──▶ Exchanges
+                                        │
+      Order / Balance / OrderExecution Queues (feedback to Overseer)
+
+  observability plane (attaches to any Queue, cross-process via shm):
+  persistence Actors, timekeeper TUI, UI
+#+end_example
+
+- =Queue= — ring of seqlocks + atomic =count= in the header. Broadcast
+  (every consumer sees every message), SPMC or MPMC. Consumers keep private
+  cursors and share /nothing/ with producers: a producer is never blocked,
+  a slow consumer is simply lapped ("sped past") and detects it from the
+  seqlock version arithmetic. Lossy by design.
+- =SeqlockVector= — same memory layout, random access instead of ring
+  semantics; used where only the /latest/ value matters (ideal positions).
+- Both live in OS shared memory (self-describing headers), so UIs,
+  persisters and telemetry tools attach from other processes without
+  touching the hot process.
+
+** Key mechanisms
+
+- Seqlock: =version: AtomicUsize= + =data: UnsafeCell<T>=, =#[repr(align(64))]=;
+  read = version/copy/version with compiler fences; write =
+  =fetch_add(1, Release)= … =store(v+2, Release)= (the =fetch_add= variant
+  ~halved write latency vs a load+store pair). =#[inline(never)]= on both so
+  the generated asm stays verifiable — the blog demonstrates, via torn-read
+  tests and =cargo asm=, that without the fences the compiler visibly
+  reorders/hoists (tests only fail for payloads ≥512 B; small payloads hide
+  the bug — the author's core lesson: *read the assembly, don't trust tests*).
+- Telemetry: every message is a =QueueMessage<T>= carrying
+  ={origin_t, publish_t}= rdtscp stamps (+16 B). The =SpineAdapter=
+  propagates =origin_t= from any consumed message to all messages produced
+  in response — an automatic causal "message tree". Timers around each
+  handler publish (start, stop) pairs to dedicated timing =Queues= in shm;
+  an external =timekeeper= process does the statistics. Always on
+  (~3–4 rdtscp @ 6–9 ns each + 16 B per message per hop).
+- Books: one L2 book per instrument+exchange, =BTreeMap= bid/ask sides
+  (van Emde Boas considered, rejected for crypto price sparsity).
+- Backtesting: all feed messages are persisted (bitcode + zstd, ~20×);
+  a =MockExchange= replays them through the /production/ system and mimics
+  fills. Explicitly *not fully deterministic*.
+- Tuning mentioned: =isolcpus=, hyperthreading off, performance governor,
+  =core_affinity=; timing offloaded so measurement stays cheap.
+
+** Published numbers (author's own, i9-14900k)
+
+| Metric                          | Value                       |
+|---------------------------------+-----------------------------|
+| Internal latency                | 0.5–10 µs per message chain |
+| Internal throughput             | ~500k msgs/s                |
+| Ingest (all 5 venues, WS)       | up to 200k msgs/s @ ~40% of one core |
+| Ideal core-to-core (his target) | ~30–40 ns                   |
+| rdtscp overhead                 | ~5–9 ns per stamp           |
+| Message tracking overhead       | +16 B and 3–4 stamps per hop |
+| Storage                         | 47 GB/day compressed ~20×   |
+
+Context that matters: Mantra trades *crypto over WAN websockets*, so
+network latency (tens of ms) dwarfs internal latency — the author says
+this explicitly and designs pragmatically for maintainability first. The
+sub-µs game below is therefore partly a different game than Mantra is
+playing; we make the internal engine honest-to-goodness fast anyway, since
+that is the point of the exercise.
+
+* Assessment: Mantra against the 2026 state of the art
+:PROPERTIES:
+:CUSTOM_ID: assessment
+:END:
+
+Method: each Mantra idea is classified against published primary sources —
+prop-shop conference talks, engineering blogs of firms that publish numbers
+(LMAX, Optiver, HRT, Jane Street, Databento, Man Group), reference
+implementations (Rigtorp, LMAX Disruptor, DPDK, Aeron, Chronicle), and the
+hardware data (core-to-core latency measurements). Full links in
+[[#references][References]].
+
+** Scorecard
+
+| Mantra idea                                      | 2026 status                          | Key evidence                                                                 |
+|--------------------------------------------------+--------------------------------------+------------------------------------------------------------------------------|
+| Seqlock-per-slot broadcast queue for market data | *state of the art* (software tier)   | Optiver's CppCon 2024 keynote presents the same shape: SPMC with per-element version counters, lap-tolerant consumers; =gattaca-com/flux= ships it in production; Linux =seqcount_latch= is the kernel precedent |
+| Seqlock implementation (fences, align, =fetch_add=, asm reading) | solid canon, competently executed | matches Rigtorp's C++ Seqlock (same compiler-fence + x86-TSO reasoning); his optimized write sits at the c2c hardware floor (~30–40 ns on a 14900K; cf. 17 ns same-CCX on a 5950X, ~21 ns on client Intel ring) |
+| Producers never blocked; consumers lap-tolerant  | correct /for market data/            | same philosophy as Chronicle's producer-centric journal and Optiver's overrun-tolerant consumers; the mistake is using it as the /only/ primitive (see below) |
+| MPMC mode via =fetch_add= + acknowledged wrap race | *behind*                            | Vyukov-style per-slot turn sequencing (Rigtorp MPMCQueue, thingbuf) and DPDK's RTS/HTS ring modes solve exactly this without "never happens in reality" |
+| One-message-at-a-time consume                    | *behind*                             | the Disruptor's core result is batch amortization: 52 ns mean/hop and throughput that /recovers/ under load because a lagging consumer drains N entries with one synchronization; DPDK burst APIs, same lesson |
+| Always-on per-message telemetry, 3–4 =rdtscp=/hop | mixed                               | stamp-and-offload matches Cook's out-of-band doctrine, and origin-propagation (causal trees) is genuinely nice; but a serializing timestamp instruction per message is precisely the "instrumentation distorts" tax Cook warns about — Optiver measures with hw counters + LLVM XRay, and per-packet truth comes from switch/NIC hardware timestamps |
+| =BTreeMap= L2 books                              | *behind*                             | Gross 2024: node containers are the anti-pattern for books; measured space: flat array 5.11 M ops/s (but collapses to 0.15 M under price drift — naive arrays are a trap), tree-of-lists ~2.8–3 M, ART+Disruptor 5.4–6.6 M, 2026 hybrid designs 30 M+/core. The right answer is hybrid ladder+spill, not BTree /or/ naive array |
+| WebSocket + JSON feeds                           | behind, venue-constrained            | binary normalized formats are the norm where available (Databento's DBN packs an MBO event into one cache line); for crypto venues WS/JSON is often all you get — the fix is SIMD parsing at the edge, which the author himself lists as future work |
+| Replay backtesting on the production binary      | right idea, missing the key property | LMAX replays journals as its debugging/DR story; Databento's "same code for backtest and live" doctrine; but Mantra's =MockExchange= is explicitly not deterministic, and its L2-based fills are the kind Databento shows to be optimistic (queue-position needs L3/MBO modeling) |
+| Shared-memory observability plane (external TUI/persisters on live queues) | *distinctive strength* | closest public analogues are Aeron IPC log buffers and Chronicle tailers; as a from-scratch personal-engine feature this is rarer in public writeups than it deserves to be |
+| Tuning: =isolcpus=, HT off, performance governor | canon, partial                       | the full checklist (Rigtorp's guide) adds =nohz_full=, =rcu_nocbs=, IRQ steering, hugepages (HRT measured 4.5× on random access), C-state caps (C6 exit ≈ 133 µs!), NUMA/CCX placement — none of which appear in the blog |
+
+** The latency-tier map (what "bleeding edge" means in 2026)
+
+| Tier                                   | Wire-to-wire reality                        | Who/what                                              |
+|----------------------------------------+---------------------------------------------+-------------------------------------------------------|
+| Software, kernel networking            | internal µs + ~7 µs kernel half-RTT; ~1 M pps ceiling | *Mantra and Dragon live here* (crypto/WAN venues)     |
+| Software, kernel bypass (Onload/ef_vi/TCPDirect) | tick-to-trade floor just under 2 µs — the PCIe NIC↔CPU hop dominates; Cook 2017: 2.5 µs is "very good" | colo prop-shop software tier                          |
+| FPGA / ASIC                            | STAC-T0 record 13.9 ns actionable latency (2024); leaders at single-to-double-digit ns | top-tier futures/equities HFT; hybrid CPU+FPGA is mainstream: software computes, hardware triggers |
+| ML-on-the-hot-path                     | single-digit µs p99 LSTM inference (STAC-ML 2025) | the current frontier /addition/                       |
+
+Mantra plays in the first tier by explicit, sensible choice: its venues are
+crypto exchanges tens of milliseconds away over WAN websockets, where
+internal-µs engineering is already 4 orders of magnitude below the network.
+Dragon stays in the same tier (user decision) and simply does the software
+better; rows 2–4 are what "bleeding edge" means when people say it about
+2026 trading systems, and no software-only redesign reaches them.
+
+** The seqlock UB elephant
+
+One thing the blog does not mention: a seqlock reader's speculative data
+copy is, formally, a data race — undefined behavior under the C++/Rust
+memory models. This is not a Mantra bug; it is the community's shared dirty
+secret (Boehm 2012 analyzed it; Rigtorp's README says the same; the
+committee's =P1478= byte-wise atomic memcpy exists precisely to legalize
+this pattern, and =taiki-e/atomic-memcpy= is the Rust workaround). On
+x86-TSO with compiler fences it works, as everyone's does. Dragon's stance
+(see [[#verification][Verification]]): confine it to one audited module, document the TSO
+assumption, adopt byte-wise atomic copies when standardized, and never let
+"it's technically UB but fine" leak past that module boundary.
+
+* Dragon: goals and non-goals
+:PROPERTIES:
+:CUSTOM_ID: goals
+:END:
+
+Goals, in priority order:
+
+1. *Correct under adversarial scheduling* — no "never happens in reality"
+   races anywhere on the trade path; concurrency proven by model checking
+   (loom) + asm inspection in CI, not by probability.
+2. *Deterministic replay* — the entire hot path is a pure function of a
+   recorded input journal. Backtest = live binary = replay, bit-for-bit.
+3. *Faster than Mantra on the same hardware* — concrete targets:
+   - internal tick-to-trade (feed bytes in → order bytes queued to kernel):
+     *p50 < 1.5 µs, p99 < 4 µs* with JSON/WS feeds; sub-µs with binary feeds.
+   - hot-path hop (stage → stage, 64 B message): *< 100 ns p50* including
+     telemetry.
+   - book update: *< 50 ns p50* (vs. hundreds of ns for =BTreeMap=).
+   - sustained ≥ 2M msgs/s ingest per feed core without loss.
+4. *Lossless trade path with backpressure* — market data may drop (latest
+   wins); order flow may not.
+5. *Observability as cheap as Mantra's or cheaper*, still always-on.
+
+Non-goals: kernel-bypass NIC support (design leaves a seam), FPGA, Windows/
+macOS production, general-purpose exchange connectivity beyond a trait,
+distributed multi-machine operation (same-host multi-process only).
+
+* Core design decisions
+:PROPERTIES:
+:CUSTOM_ID: decisions
+:END:
+
+Each decision states the mechanism, why it is faster/safer than Mantra's
+equivalent, and the risk it carries.
+
+** D1 — Hybrid ICC fabric, not one primitive everywhere
+:PROPERTIES:
+:CUSTOM_ID: d1
+:END:
+
+Mantra uses seqlock broadcast queues for /everything/. Broadcast is the
+right shape for fan-out planes and the wrong shape for point-to-point flow:
+every read is a full =T= copy that must be version-validated and may retry
+under writer bursts, and every consumer polls cache lines the producer keeps
+invalidating.
+
+Dragon uses three primitives, chosen per edge:
+
+| Edge shape                         | Primitive                                   | Why                                                       |
+|------------------------------------+---------------------------------------------+-----------------------------------------------------------|
+| point-to-point, lossless (orders)  | SPSC ring, cached head/tail, batch drain    | no retries ever, no shared-state contention, backpressure |
+| fan-out, latest-wins (market data) | seqlock broadcast ring (Mantra-style)       | producers immune to consumers; lossy is correct here      |
+| latest-state (positions, config)   | seqlock slot array (SeqlockVector-style)    | random access, overwrite semantics                        |
+
+The SPSC ring is the workhorse: producer and consumer each own their index
+cache line; each side keeps a /cached copy/ of the other's index and only
+re-reads the shared line when the cache runs out. Rigtorp measured this
+exact optimization at ~20× throughput on a ring (5.5 M → 112 M items/s
+cross-chiplet) because the naive version pays ~3 coherence misses per
+read/write pair; his SPSCQueue clocks 133 ns round-trip (~66 ns one-way)
+on Zen 2 — which is what the <100 ns hop target in [[#goals][Goals]] is calibrated
+against. With batch drain, amortized synchronization per message
+approaches zero — the LMAX Disruptor lesson (52 ns mean/hop, and
+throughput that /recovers/ under load as lagging consumers drain in
+batches).
+
+One layout detail Mantra misses: contended index pairs are padded to
+*128 B*, not 64 B — Intel's spatial prefetcher pulls cache lines in
+adjacent pairs, so 64 B-padded neighbors still false-share
+(=crossbeam_utils::CachePadded= uses 128 B on x86-64 for this reason;
+Rigtorp's Seqlock pads to 128 B likewise).
+
+Risk: three primitives instead of one is more code. Mitigation: all three
+share the seqlock/slot vocabulary and one =dragon-icc= crate with a single
+test/bench harness.
+
+** D2 — Single-writer principle; no MPMC anywhere hot
+:PROPERTIES:
+:CUSTOM_ID: d2
+:END:
+
+Mantra's MPMC mode reserves slots with =fetch_add= on a shared counter and
+carries a documented wrap race ("in reality it's clear this never happens"
+— [[https://louisponet.github.io/blog/posts/icc-2-queues-vectors/#producer][ICC Pt 2, Producer]]). A trading engine should not carry
+correctness-by-improbability on the path that sends money.
+
+Dragon: every queue has exactly one writer — LMAX's design rule verbatim
+("one core writing to any memory location"; moodycamel's MPMC reaches the
+same conclusion by building MPMC as per-producer sub-queues). Where
+Mantra would use MPMC (N producers → one queue), Dragon uses N SPSC
+rings + the consumer polls round-robin, or shards upstream by instrument
+so the fan-in never forms. If a true MPMC edge ever becomes unavoidable,
+the fallback is a Vyukov-style per-slot turn queue (Rigtorp MPMCQueue
+shape), never counter+hope.
+Consequences:
+
+- the wrap race is structurally impossible;
+- no =fetch_add= contention, no cross-producer cache-line ping-pong;
+- ordering per producer is total and per queue is explicit (merge order is
+  the consumer's deliberate choice, journaled — see D5).
+
+Risk: fan-in polling costs one cache-line load per empty ring per
+iteration. With ≤8 upstream rings per stage this is tens of ns per idle
+loop and zero on the message-present path (the hit line is the one being
+read anyway).
+
+** D3 — Batching as a first-class API
+:PROPERTIES:
+:CUSTOM_ID: d3
+:END:
+
+Mantra's consume path is one-message-at-a-time: version check, fences,
+copy, cursor bump — per message. Dragon's rings expose
+=drain(&mut self, impl FnMut(&[T]))= and =claim_n(n) -> &mut [T]=:
+one synchronization, N messages. Under burst (which is exactly when
+latency matters — quote storms), per-message overhead collapses:
+fences, cursor publication, and branch checks amortize across the batch,
+and the copies become straight-line, prefetchable =memcpy= runs.
+
+Batching also feeds D6: one telemetry stamp per batch boundary plus a
+count is nearly as informative as per-message stamps at a fraction of the
+cost — and per-message stamps remain available at sampled rate.
+
+Risk: batch APIs invite unbounded latency if a stage waits to fill
+batches. Rule: *never wait for a batch* — drain whatever is there, size 1
+included. Batches happen naturally under load, never by delay.
+
+** D4 — Message model: small fixed PODs + arena for bulk
+:PROPERTIES:
+:CUSTOM_ID: d4
+:END:
+
+Like Mantra: hot messages are =Copy= PODs, no serde on the hot path, and
+whole-struct copies through the rings. Unlike Mantra:
+
+- Control-path messages are budgeted to *≤64 bytes* (one cache line,
+  header included), enforced by a =const= assert per type. Mantra's
+  =QueueMessage<T>= adds 16 B of tracking to every =T=; Dragon packs
+  tracking into 8 B (see D6) and keeps the whole frame in one line
+  whenever possible — one line transferred core-to-core instead of two
+  halves the MESI traffic for small messages.
+- Bulk payloads (book snapshots, full depth updates) do not travel through
+  rings. They live in a shared, generation-stamped arena
+  (seqlock-versioned pages); messages carry a =(page, generation)= handle.
+  Readers validate the generation after copy-out, exactly like a seqlock
+  read. This removes the "big =T= makes every queue slot huge and every
+  lap catastrophic" failure mode and keeps ring slots uniform.
+- =#[repr(C, align(64))]= everywhere, =zerocopy=-derived layouts, explicit
+  fixed-point integers (price ticks: =i64=; quantities: =u64= with
+  per-instrument scaling fixed at session start; floats never touch the
+  hot path — parse once at the edge, compare as integers forever).
+
+Risk: an arena adds lifetime discipline (generations must outlive slow
+readers of the observability plane). Mitigation: generation wraparound is
+detected identically to queue lapping; observability readers copy-out
+immediately like any other consumer.
+
+** D5 — Deterministic core with an event-sourced journal
+:PROPERTIES:
+:CUSTOM_ID: d5
+:END:
+
+The biggest architectural upgrade over Mantra, and the one its author
+adopted himself after the blog series: [[https://github.com/gattaca-com/flux][=gattaca-com/flux=]] (2026, Ponet is
+the top contributor) carries Mantra's ICC layer forward under the banner
+"deterministic, low-latency, tile-based pipelines with broadcast queues" —
+determinism is the headline word he added. LMAX ran this way in
+production (journal + snapshot + replay, restart under a minute, replay
+of production journals as the debugging story), and Jane Street's JX is
+deterministic state machines over a totally ordered stream; this is the
+proven shape for correctness /and/ speed.
+
+Mechanism:
+
+- Every source of nondeterminism enters the system as a *journaled event*:
+  network bytes (with receive timestamp), timer fires, operator commands,
+  config changes. Journals are per-input-stream, append-only, mmap'd,
+  written by the I/O edge cores (not the hot cores).
+- Everything downstream of the journal is a *deterministic state machine*:
+  same journal in, same orders out, bit for bit. No wall-clock reads, no
+  RNG, no iteration over hash maps with random seeds on the hot path
+  (=FxHashMap=/=BTreeMap= or fixed-order structures only, seeds pinned).
+- Replay mode feeds the same state machines from the journal instead of
+  sockets. Backtest = replay + a =SimExchange= whose fill model consumes
+  the same journal clock (queue-position model as a pluggable policy).
+  A CI job replays golden journals and diffs emitted order streams — any
+  unintended behavior change fails the build. Latency regressions are
+  caught the same way from replayed telemetry.
+
+Why this is also a /speed/ feature, not just hygiene: deterministic state
+machines are single-threaded by construction, which is exactly what lets
+each stage run lock-free, allocation-free, and branch-predictable; and
+performance work becomes safe at high velocity because replay proves
+behavior didn't change while you were making it faster.
+
+Risk: strict determinism forbids convenient things (ad-hoc wall-clock
+logging in stages). The observability plane (D6) exists precisely so the
+hot path never needs them.
+
+** D6 — Time and telemetry: as observable as Mantra at ~10× less cost
+:PROPERTIES:
+:CUSTOM_ID: d6
+:END:
+
+Keep from Mantra (they are genuinely good): origin-timestamp propagation
+(the causal message tree), offloading raw stamps to an out-of-band plane
+consumed by an external process, TUI-style live histograms.
+
+Change:
+
+- *=rdtsc=, not =rdtscp=, on the hot path.* =rdtscp= waits until all prior
+  loads are globally visible — it is a partial serializer; that is a
+  desirable property /inside a benchmark/ and a tax /inside a pipeline/.
+  Mantra takes 3–4 =rdtscp= per message per hop, always on
+  ([[https://louisponet.github.io/blog/posts/message-tracking/#performance][Message Tracking, Performance]]). Dragon stamps with plain =rdtsc=
+  (no serialization; ~4–6 ns) and reserves serialized stamping
+  (=lfence;rdtsc= / =rdtscp=) for the benchmark harness where ordering is
+  the point.
+- *8 bytes of tracking, not 16.* Frame header carries =origin_tsc: u48=
+  (wraps in ~24 h at 3.2 GHz — wrap-corrected offline, sessions are
+  intraday) + =stage_id: u8= + =flags: u8=. Publish deltas are recovered on the observability plane
+  from (origin, publish) pairs the /edges/ emit, not carried in-band by
+  every hop.
+- *Per-message stamping is sampled* (1-in-N, N per queue, default 64,
+  settable to 1 for debugging = exactly Mantra's mode). Batch boundaries
+  are always stamped (D3), so aggregate rates/latencies stay exact;
+  message-tree reconstruction runs at sample rate except on the order
+  path, where it is always on (order flow is sparse — the 25–40 ns of
+  full tracking is irrelevant there, and audit needs it).
+- Offline analysis: HdrHistogram-compatible logs, explicitly
+  coordinated-omission-aware (record intended-start times under load, not
+  just service times).
+
+Net effect: the market-data fire hose pays ~2–5 ns amortized telemetry per
+message instead of ~25–40 ns, while the order path keeps full always-on
+causality — strictly more observability where it matters, strictly less
+tax where it doesn't.
+
+** D7 — Order books: flat ladders, not BTreeMaps
+:PROPERTIES:
+:CUSTOM_ID: d7
+:END:
+
+Mantra: =BTreeMap= per side ([[https://louisponet.github.io/blog/posts/hello-world/#l2-orderbooks][Hello World, L2 Orderbooks]]) — node
+allocations, pointer chasing, cache misses on every update; fine at 35k
+msgs/s, hostile at millions.
+
+Dragon: the classic fast-book layout —
+
+- prices are integer ticks (D4); each side is a *flat ladder*: a
+  power-of-two array of levels indexed by =(tick - anchor) & mask=,
+  centered on the touch, holding aggregate qty (+ optional count).
+  Updates inside the window are one indexed store (~a few ns, one line).
+  BBO tracking is a couple of compares; best-level scan is linear over
+  contiguous memory (prefetch-friendly).
+- levels outside the window (crypto's long sparse tails, the author's
+  reason for rejecting fixed-universe structures) spill to a compact
+  overflow =FxHashMap= touched only by far updates; window re-anchoring
+  is an explicit, measured slow path (amortized, bounded, journaled).
+- one writer per book (D2): the book-builder stage owns its instruments'
+  ladders; models read book /events/ or snapshot pages (D4), never share
+  the ladder cache lines with the writer.
+
+Expected effect: book update p50 drops from "BTreeMap hundreds of ns under
+misses" to "tens of ns", and — more important — update cost becomes flat
+and predictable under quote storms exactly when BTree rebalancing and
+allocator noise would spike.
+
+Risk: re-anchoring pathologies on flash moves — and this risk is real,
+not theoretical: the 2026 matching-engine benchmark measured the naive
+flat-array book collapsing from 5.11 M ops/s to 0.15 M under a 60% price
+swing (linear scans over emptied levels). Hence the /hybrid/: bounded
+window + spill map + hysteresis re-anchoring in large steps, all three
+measured by the always-on batch stamps. The pure ladder is a trap; the
+pure tree is slow; the hybrid is the point.
+
+** D8 — Feed and gateway I/O: dedicated edge cores, no async runtime
+:PROPERTIES:
+:CUSTOM_ID: d8
+:END:
+
+Mantra is NO-ASYNC and right about it; Dragon keeps that and sharpens the
+edges (the blog doesn't detail its socket layer; its listed future work —
+"improved parsing of market data messages and direct NIC access" — points
+the same direction).
+
+- *Edge cores* own sockets: nonblocking sockets polled in a pinned busy
+  loop (raw =epoll= in level or busy-poll mode; =SO_BUSY_POLL= +
+  =busy_poll= sysctls where available). No tokio/async — state machines
+  per connection, exactly like the rest of the engine.
+- *Parse once, at the edge, to integers.* WS/JSON venues get SIMD-class
+  JSON parsing (=sonic-rs= / =simd-json=) with venue-specific fast paths
+  that extract the 4–6 fields that matter without building a DOM; prices
+  and quantities go straight to fixed-point ticks. The normalized 64-byte
+  =MdEvent= is what enters the journal and the fabric. (When a binary
+  venue protocol — SBE/ITCH-style or FIX/SP — is added, only the edge
+  decoder changes; the seam is the =FeedTransport= + =Decoder= traits,
+  which is also where kernel-bypass would slot in, out of scope.)
+- *Gateway path mirrors it*: strategy emits =OrderIntent= (POD), the
+  venue gateway core owns encoding (pre-built message templates, patched
+  fields — no formatting on the hot path; pre-signed/pre-allocated where
+  venue rules allow) and the socket write. Kernel send cost (~2–5 µs
+  syscall-to-wire on tuned boxes) dominates this hop in the software-only
+  tier; the design goal is that /everything before the syscall/ is
+  < 500 ns.
+
+Risk: busy-polling edge cores burn cores. That is the deal in this tier;
+core budget is explicit in the deployment map (below).
+
+** D9 — Risk and order state: table-driven, in the hot path, branch-light
+:PROPERTIES:
+:CUSTOM_ID: d9
+:END:
+
+(The blog doesn't describe Mantra's risk layer; the Overseer reconciles
+ideal-vs-live positions. This section is therefore additive, not
+comparative.)
+
+- Pre-trade checks (price bands, size/notional caps, position and
+  in-flight limits, self-trade guards, kill switch) run inside the
+  strategy→gateway stage as pure table lookups against per-instrument
+  =RiskLimits= rows — no locks, no maps, no branches beyond compare+mask;
+  the kill switch is one atomic flag checked per batch.
+- In-flight order state is a fixed-capacity slab of order FSMs
+  (=New→Acked→PartFill*→Done/Canceled/Rejected=), indexed by a dense
+  local id carried in venue =clOrdID=; reconciliation against venue
+  feedback is the same deterministic state machine in live and replay.
+
+** D10 — Deployment map: cores, memory, OS
+:PROPERTIES:
+:CUSTOM_ID: d10
+:END:
+
+Software-only tier, everything below is standard-kernel:
+
+- *Core map* (example, 8 isolated cores): 1–2 feed-edge, 1 book-builder,
+  1–2 strategy, 1 gateway-edge, 1 journal/persist, 1 observability spill;
+  housekeeping stays on non-isolated cores. Isolation: =isolcpus= +
+  =nohz_full= + =rcu_nocbs= on the hot set; IRQ affinity steered away
+  from it (NIC IRQs pinned near — same NUMA node/CCX as — the edge cores,
+  not on them).
+- *Topology-aware placement*: adjacent pipeline stages on the same
+  L3/CCX; producer→consumer pairs never split across sockets; on AMD
+  Zen the measured gap is ~17 ns same-CCX vs ~85 ns cross-CCX (5950X,
+  core-to-core-latency tool) — a 5× tax for getting placement wrong.
+  Placement is config, not luck, and validated at startup (measure a c2c
+  ping across the chosen pairs, refuse to start if it exceeds the
+  expected floor by 3×).
+- *Memory*: rings/arenas/journals on hugepage-backed shm (=memfd= +
+  =MAP_HUGETLB= 2 MB): fewer TLB misses on exactly the memory every hop
+  touches (HRT measured 4.5× on large random access; a TLB miss is ~3
+  dependent loads ≈ 200 ns); everything =mlock=-ed; NUMA-local
+  allocation per owning core.
+- *CPU state*: performance governor, C-states capped (=max_cstate=1= /
+  =intel_idle= tuning), SMT off on the hot set, spectre mitigations
+  reviewed per box (documented, deliberate choice).
+- Same shm observability plane as Mantra: timekeeper TUI, persisters, UI
+  attach as external processes on housekeeping cores.
+
+* The tick-to-trade walk, with a latency budget
+:PROPERTIES:
+:CUSTOM_ID: budget
+:END:
+
+Path: venue WS frame → edge parse → journal stamp+publish → book update →
+signal → risk → order intent → gateway encode → =send()= enqueued.
+
+| Hop                                  | Mantra (blog)                  | Dragon target (p50)       | Mechanism delta                         |
+|--------------------------------------+--------------------------------+---------------------------+------------------------------------------|
+| socket read → parsed event           | (not published; JSON via WS)   | 300–800 ns (JSON)         | SIMD/fast-path field extraction, D8      |
+| parsed → on fabric (incl. journal)   | queue write ~50–80 ns          | 60–120 ns incl. journal   | seqlock write + mmap journal append, D5  |
+| fabric hop (stage→stage, 64 B)       | ~100s ns + 25–40 ns telemetry  | < 100 ns incl. telemetry  | SPSC cached-index ring + sampled stamps  |
+| book update                          | BTreeMap, ~100s ns worst cases | 20–50 ns                  | flat ladder, D7                          |
+| signal + risk + intent               | (strategy-dependent)           | 100–300 ns for simple sig | branch-light tables, POD intents         |
+| gateway encode → syscall issued      | (not published)                | < 500 ns                  | template patching, D8                    |
+| *total internal (excl. kernel/wire)* | 0.5–10 µs                      | *< 1.5 µs p50, < 4 µs p99* |                                          |
+
+Kernel =send()=→wire (~2–5 µs, box-dependent) is the software-tier floor
+and identical for both engines; it is listed so nobody mistakes internal
+numbers for wire-to-wire ones. Every row above is a measurable exit
+criterion in the roadmap; targets are estimates until M2 benches exist,
+and are stated for a tuned Linux x86 box per D10.
+
+Throughput: book-builder core sustains ≥ 2M updates/s (Mantra's ingest
+peak is 200k/s at ~40% of one core parsing included — different work, but
+the order-of-magnitude headroom is the point of D3+D7).
+
+* What Dragon deliberately keeps from Mantra
+:PROPERTIES:
+:CUSTOM_ID: keep
+:END:
+
+Credit where due — these survive contact with 2026 practice and are kept
+nearly as-is:
+
+1. *The shm observability plane* — external tools attaching to broadcast
+   queues without perturbing the hot process is Mantra's best idea, and
+   rarer in public writeups than it should be.
+2. *Origin-timestamp propagation* (causal message trees) — kept, at 8 B.
+3. *Timing offload* — stamps raw on the hot path, statistics elsewhere.
+4. *Replay-first backtesting on the production binary* — kept and
+   upgraded to full determinism (D5).
+5. *No async* — cooperative pinned loops beat runtime schedulers in this
+   regime; both engines agree.
+6. *Simplicity discipline* — Mantra's <15k LOC is a feature. Dragon's
+   M0–M3 scope should stay comparable; every crate exists to delete a
+   class of bugs, not to add a capability nobody asked for.
+7. *The asm-verification culture* — reading =cargo asm= output beats
+   trusting tests for concurrency primitives; Dragon turns the habit into
+   CI (see verification).
+
+* Verification rig
+:PROPERTIES:
+:CUSTOM_ID: verification
+:END:
+
+- *Model checking*: every ICC primitive has =loom= tests (interleaving
+  exploration under the C11 model — knowing loom's documented limits:
+  SeqCst approximated as AcqRel and incomplete exploration, so loom
+  passing is necessary, not sufficient) and =miri= runs for UB
+  (via =tools/verify.sh=; weak-memory emulation disabled — miri's store
+  buffers are documented to allow fence behaviors C++ forbids (miri#2301)
+  and falsely tear the seqlock, so *loom owns ordering, miri owns
+  provenance/uninit/data-races* — each tool at what it models faithfully). The
+  seqlock read is still, strictly, a data race under the memory model
+  (as is everyone's — Rigtorp's C++ one included; see the UB note in the
+  assessment). Dragon isolates it behind one audited =unsafe= module
+  using byte-wise-atomic-style copies (=taiki-e/atomic-memcpy= now,
+  =P1478= semantics when standardized), documents the x86-TSO
+  assumptions, and gates any change on loom + asm review.
+- *Torn-read stress tests* exactly in the blog's style (counter-filled
+  arrays, ≥512 B payloads — the size at which the blog showed naive code
+  actually fails) as standard integration tests.
+- *Asm snapshot tests*: CI disassembles =read=/=write=/=drain= for
+  representative =T= sizes and diffs against blessed snapshots; a rustc
+  upgrade that reorders the protocol fails loudly (institutionalizing the
+  blog's manual habit). Implemented: =crates/dragon-icc/tools/check-asm.sh=
+  over =examples/asm_probe.rs= shims, snapshots per target triple in
+  =crates/dragon-icc/asm/=.
+- *Benchmark harness*: serialized-stamp (=lfence=-fenced =rdtsc=)
+  micro-benches for ICC hops with contended and uncontended variants, on
+  isolated cores, reported as full HdrHistogram distributions (never
+  means), coordinated-omission-aware for throughput runs.
+- *Replay gates* (D5): golden-journal CI — byte-identical order streams,
+  plus latency-distribution regression thresholds from replayed telemetry.
+- *Determinism check*: replay every journal twice in CI, diff outputs;
+  any divergence is a build failure naming the first divergent event.
+
+* Build roadmap
+:PROPERTIES:
+:CUSTOM_ID: roadmap
+:END:
+
+Each milestone has an exit benchmark; no milestone starts before the
+previous one's numbers are green on the target box.
+
+- *M0 — =dragon-icc= + bench rig* (the foundation): seqlock, broadcast
+  ring, SPSC ring with batch drain/claim, snapshot store, arena; loom +
+  miri + asm snapshots + torn-read suite; c2c baseline tool.
+  Exit: SPSC hop < 100 ns p50 / broadcast fan-out to 4 consumers with
+  producer regression < 10%; all model checks green.
+  /Status 2026-08-19: code-complete in =crates/dragon-icc=. The arena (D4)
+  landed — round-robin seqlock-versioned pages, 16 B =(page, generation)=
+  handles, reuse detected as lapping — with integrity + transport-stress
+  suites and a loom model of the handle-causality chain. Miri is wired in
+  and immediately earned its keep: it caught a provenance bug in
+  =spsc::push_slice= (single-slot pointer used for a multi-slot copy) and a
+  padding-bytes UB that establishes a documented contract — seqlock
+  payloads must have no padding bytes (see =seqlock.rs=). Weak-memory
+  emulation is disabled for miri runs (documented false positives around
+  fences, miri#2301; ordering exploration is loom's job). Asm snapshots
+  wired: =crates/dragon-icc/tools/check-asm.sh= diffs the hot-path
+  instruction streams against blessed per-triple snapshots
+  (aarch64-apple-darwin blessed; bless x86_64 on the homelab). The whole
+  gate is one command: =tools/verify.sh= — all model checks green. First
+  indicative numbers (macOS arm64, unpinned!): SPSC one-way p50 52 ns,
+  batch-64 throughput 735 M msgs/s, broadcast one-way p50 83 ns. The one
+  remaining M0 exit item: the pinned Linux benchmark run
+  (=docs/homelab-bench.org=)./
+- *M1 — time, telemetry, journal*: rdtsc clock + calibration, 8 B
+  tracking headers, sampled stamping, timekeeper-style TUI reading the
+  telemetry plane; mmap journal writer/reader + replay determinism check.
+  Exit: telemetry tax ≤ 5 ns amortized per message at N=64 sampling;
+  journal append < 60 ns p50; double-replay determinism green.
+- *M2 — market data spine*: edge core (epoll/busy-poll), sonic-rs
+  fast-path decoders for 2 venues, normalized =MdEvent=, flat-ladder
+  books + snapshot pages.
+  Exit: wire-bytes→book-updated < 1 µs p50 on recorded real feeds;
+  ≥ 2M replayed updates/s on one book core; book update < 50 ns p50.
+- *M3 — strategy + sim exchange*: strategy trait over book events +
+  snapshot reads, risk tables, order FSM slab; =SimExchange= with
+  pluggable fill/queue-position models consuming the journal clock.
+  Exit: journal→orders deterministic across runs; internal tick-to-trade
+  < 1.5 µs p50 on replayed storms with a toy market-making strategy.
+- *M4 — live gateway*: one real venue (start where Mantra started —
+  a crypto venue with decent WS/REST or FIX), template-patching encoder,
+  paper-trading mode, kill switch drills.
+  Exit: strategy→syscall < 500 ns p50; full loop paper-trades a session
+  with zero order-path drops and a complete causal audit trail.
+- *M5 — hardening*: chaos (kill a consumer mid-storm, lap the
+  observability plane, journal disk-full), startup topology validation,
+  operational runbook.
+
+* Verdict: is the blog bleeding edge?
+:PROPERTIES:
+:CUSTOM_ID: verdict
+:END:
+
+Short answer: *no — and that's not an insult.* Long answer in three parts:
+
+1. *The techniques are established canon, executed well.* Seqlocks (Linux,
+   2003), lap-tolerant broadcast rings, core pinning, TSC timing with
+   offloaded analysis, replay-driven backtesting — this is the
+   2011–2017 published playbook (Disruptor paper 2011, WK Selph 2011,
+   Cook 2017, Rigtorp's guides) done competently in Rust. Nothing in the
+   blog is novel research, and several load-bearing pieces sit visibly
+   behind reference practice: the probabilistic MPMC, no batching,
+   BTreeMap books, non-deterministic backtests, always-on serializing
+   timestamps.
+
+2. *One piece is genuinely at the software frontier, by convergence.* The
+   per-slot-versioned broadcast queue with zero producer↔consumer shared
+   state is the same design Optiver's David Gross presented as their
+   evolution in a CppCon 2024 keynote, and the same design that ships in
+   =gattaca-com/flux= (2026). Mantra's author arrived there independently
+   and /published the reasoning with benchmarks and assembly/ — as
+   pedagogy, the ICC posts are better than almost anything public on the
+   topic. The shared-memory observability plane built on top of it is the
+   blog's most distinctive idea.
+
+3. *The strongest validation is what happened next.* The blog has
+   essentially zero public reception (no HN/Lobsters/Reddit threads —
+   a genuinely under-read resource), but its author now maintains the
+   same architecture professionally: he is the top contributor to
+   =gattaca-com/flux=, an Ethereum block-building firm's open framework —
+   which is Mantra's ICC layer plus exactly the two properties the blog
+   version lacks: *determinism* ("deterministic, low-latency, tile-based
+   pipelines") and *tested backpressure* on the network layer. The
+   author's own production trajectory confirms the gap analysis behind
+   Dragon's D2/D5.
+
+Against the 2026 frontier (kernel-bypass software at a ~2 µs tick-to-trade
+floor, FPGA at 13.9 ns, hybrid CPU+FPGA as the mainstream top tier), a
+kernel-networking crypto engine is two tiers away — but that comparison is
+about hardware access, not ideas. Verdict as a sentence: /excellent,
+under-appreciated engineering pedagogy assembled from the established HFT
+software canon, with one genuinely frontier-grade component (the ICC
+layer) — and enough known-better-practice gaps that a redesign like Dragon
+has real, measurable room to be faster./
+
+* References
+:PROPERTIES:
+:CUSTOM_ID: references
+:END:
+
+** The Mantra corpus ([[https://louisponet.github.io/blog][louisponet.github.io/blog]])
+- [[https://louisponet.github.io/blog/posts/hello-world/][Hello World, this is Mantra]] · [[https://louisponet.github.io/blog/posts/icc-1-seqlock/][ICC Pt 1: Seqlock]] · [[https://louisponet.github.io/blog/posts/icc-2-queues-vectors/][ICC Pt 2: Queues and SeqLock Vectors]] · [[https://louisponet.github.io/blog/posts/message-tracking/][Automatic Message Tracking and Timing]] · [[https://github.com/louisponet][the author]]
+- Author's public code: [[https://github.com/louisponet/ma_ipc][ma_ipc]] (the actual =ma_queues= seqlock/queue/vector crate), [[https://github.com/louisponet/ma_timing][ma_timing]], [[https://github.com/louisponet/blog][blog source (incl. companion code)]], [[https://github.com/gattaca-com/flux][gattaca-com/flux]] (2026 production descendant; Ponet is top contributor), [[https://github.com/louisponet/Trading.jl][Trading.jl]] (his earlier Julia framework)
+
+** Architectures and reference systems
+- Fowler, [[https://martinfowler.com/articles/lmax.html][The LMAX Architecture]] — 6 M orders/s single thread; journal+snapshot+replay; "one core writing to any memory location"
+- [[https://lmax-exchange.github.io/disruptor/disruptor.html][LMAX Disruptor technical paper]] — 52 ns mean/hop vs 32,757 ns ABQ; multicast 9.4 M vs 1.1 M ops/s; the batching effect
+- [[https://aeron.io/other/state-machine-replication-trading-systems/][Aeron Cluster: state-machine replication for trading]] · [[https://aws.amazon.com/blogs/industries/aeron-on-aws-2025-performance-benchmark-results/][Aeron on AWS 2025 benchmarks]] · [[https://www.man.com/technology/special-fx-execution-system-on-aeron][Man Group FX system on Aeron]] (IPC RTT ~0.25 µs)
+- Jane Street, [[https://www.janestreet.com/tech-talks/building-an-exchange/][How to Build an Exchange]] — deterministic state machines over a totally ordered multicast stream
+- [[https://seastar.io/shared-nothing/][Seastar shared-nothing]] · Enberg et al., [[https://penberg.org/papers/tpc-ancs19.pdf][thread-per-core tail latency (−71%)]]
+- Databento: [[https://databento.com/blog/real-time-tick-data][OPRA on one server (shared-nothing, <2k lines of C book building)]] · [[https://databento.com/microstructure/tick-to-trade][tick-to-trade explainer (software floor ≈ 2 µs, PCIe-dominated)]] · [[https://databento.com/blog/backtesting-market-replay][same-code backtest/live]] · [[https://databento.com/blog/getting-queue-position-from-l2-and-order-book-data][queue-position modeling]]
+
+** Prop-shop canon
+- Carl Cook (Optiver), CppCon 2017, [[https://www.youtube.com/watch?v=NH1Tta7purM][When a Microsecond Is an Eternity]] — slowpath removal, cache warming, pools, 2.5 µs "very good" (2017), hw-timestamped e2e measurement ([[https://github.com/CppCon/CppCon2017/blob/master/Presentations/When%20a%20Microsecond%20Is%20an%20Eternity/When%20a%20Microsecond%20Is%20an%20Eternity%20-%20Carl%20Cook%20-%20CppCon%202017.pdf][slides]])
+- David Gross (Optiver), [[https://www.youtube.com/watch?v=8uAW5FQtcvE][Trading at Light Speed (Meeting C++ 2022)]] · [[https://cppcon.org/2024-keynote-david-gross/][When Nanoseconds Matter (CppCon 2024 keynote)]] — contiguous memory over node containers; SPMC with per-element versions
+- HRT, [[https://www.hudsonrivertrading.com/hrtbeat/low-latency-optimization-part-1/][Understanding Huge Pages]] — 4.5× random-access speedup on 32 GiB
+
+** ICC primitives
+- Rigtorp: [[https://github.com/rigtorp/Seqlock][Seqlock]] (fences + x86-TSO reasoning) · [[https://github.com/rigtorp/SPSCQueue][SPSCQueue]] (cached indices; 133 ns RTT, ~363 M ops/s) · [[https://rigtorp.se/ringbuffer/][Optimizing a ring buffer]] (index caching = 20×; ~3 coherence misses/pair) · [[https://github.com/rigtorp/MPMCQueue][MPMCQueue]] (per-slot turns) · [[https://github.com/rigtorp/awesome-lockfree][awesome-lockfree]]
+- Boehm, [[https://dl.acm.org/doi/10.1145/2247684.2247688][Can Seqlocks Get Along with Programming Language Memory Models?]] (MSPC 2012) · [[https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2022/p1478r8.html][P1478 byte-wise atomic memcpy]] · [[https://github.com/taiki-e/atomic-memcpy][atomic-memcpy (Rust)]]
+- [[https://docs.kernel.org/locking/seqlock.html][Linux kernel seqlock/seqcount_latch docs]] · [[https://doc.dpdk.org/guides/prog_guide/ring_lib.html][DPDK rte_ring (RTS/HTS modes, bulk/burst)]] · [[https://moodycamel.com/blog/2014/detailed-design-of-a-lock-free-queue][moodycamel design (per-producer sub-queues)]] · [[https://github.com/OpenHFT/Chronicle-Queue][Chronicle Queue]] (producer-centric mmap journal; p99 0.78 µs @ 40 B)
+- Rust ecosystem: [[https://github.com/eclipse-iceoryx/iceoryx2][iceoryx2]] (zero-copy shm IPC, sub-100 ns claims) · [[https://github.com/mgeier/rtrb][rtrb]] · [[https://github.com/hawkw/thingbuf][thingbuf]] (Vyukov slots) · [[https://docs.rs/crossbeam-utils/latest/crossbeam_utils/struct.CachePadded.html][CachePadded]] (128 B on x86-64: adjacent-line prefetcher) · [[https://github.com/tokio-rs/loom][loom]] · [[https://github.com/metrics-rs/quanta][quanta]] · [[https://github.com/tikv/minstant][minstant]] · [[https://github.com/nkaz001/hftbacktest][hftbacktest]] (L3 queue-position backtesting) · [[https://github.com/Abso1ut3Zer0/nexus][nexus]] (2026: SPSC + conflation slot + prefaulted slab — convergent with D1)
+
+** Hardware baselines
+- [[https://github.com/nviennot/core-to-core-latency][core-to-core-latency]] — 5950X: 17 ns same-CCX / 85 ns cross-CCX; client Intel ring ~20 ns; server mesh ~48–108 ns, 2–3× cross-socket
+- [[https://chipsandcheese.com/p/core-to-core-latency-data-on-large-systems][Chips and Cheese: c2c on large systems]] · [[https://chipsandcheese.com/p/amds-zen-4-part-2-memory-subsystem-and-conclusion][Zen 4 memory subsystem]] (L2 ≈ 2.4 ns, L3 ≈ 8–9 ns, DRAM ≈ 73 ns)
+
+** Measurement and tuning
+- [[https://rigtorp.se/low-latency-guide/][Rigtorp low-latency tuning guide]] (isolcpus/nohz_full/rcu_nocbs/IRQ/mlockall; ~18 µs max jitter demonstrated)
+- Paoloni (Intel), [[https://cis.temple.edu/~qzeng/cis3207-spring18/files/ia-32-ia-64-benchmark-code-execution-paper.pdf][How to Benchmark Code Execution Times]] (serialized TSC methodology)
+- Tene: [[https://github.com/giltene/wrk2][wrk2 / coordinated omission]] · [[https://www.scylladb.com/2021/04/22/on-coordinated-omission/][CO explainer]] · [[http://hdrhistogram.org/][HdrHistogram]]
+- C-state exit latencies (POLL 0 → C6 ≈ 133 µs): [[https://lenovopress.lenovo.com/lp1945-using-processor-idle-c-states-with-linux-on-thinksystem-servers][Lenovo/RHEL docs]] · busy-poll −7 µs: [[https://blog.cloudflare.com/how-to-achieve-low-latency/][Cloudflare]]
+- Frontier context: [[https://docs.stacresearch.com/news/AMD240422][STAC-T0: 13.9 ns actionable latency (Exegy/AMD, 2024)]] · [[https://blogs.nvidia.com/blog/stac-ml-inference-gpu/][STAC-ML single-digit-µs inference]]
+
+** Order books
+- WK Selph, [[https://gist.github.com/halfelf/db1ae032dc34278968f8bf31ee999a25][How to Build a Fast Limit Order Book]] (archived) · [[https://github.com/enewhuis/liquibook][liquibook]] (2–2.5 M inserts/s) · [[https://arxiv.org/html/2606.01183v1][2026 matching-engine benchmark]] (flat array 5.11 M/s collapsing to 0.15 M/s under drift; hybrid designs 30 M+/s)
+
+# Research compiled 2026-07-08 with two web-research passes; every number
+# above traces to one of these sources. Flags from research: Gross's exact
+# order-book ns figures are video-only; Ponet's seqlock latencies are read
+# from his plots (no numeric table); kernel-overhead "20–50 µs under load"
+# circulates from secondary sources only and is excluded from the tables.

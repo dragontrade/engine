@@ -1,0 +1,102 @@
+#+TITLE: Dragon M0 — homelab benchmark runbook (Linux/Intel)
+#+DATE: 2026-07-09
+
+Purpose: produce the official M0 exit-criteria numbers on the Intel homelab
+(dev Mac is unpinned + coarse counter → indicative only). Assumes Linux on
+bare metal; a VM works for a first pass but adds jitter and may hide
+=constant_tsc= — prefer bare metal or a pinned-CPU VM for the real run.
+
+* 0. Get the code over
+
+#+begin_src sh
+git clone git@github.com:dragontrade/engine.git ~/engine   # needs a key with repo access
+#+end_src
+
+Or, for uncommitted work-in-progress, copy exactly the tracked files:
+
+#+begin_src sh
+cd ~/Projects/engine && git ls-files | rsync -a --files-from=- . <homelab>:~/engine/
+#+end_src
+
+* 1. Prerequisites (once)
+
+#+begin_src sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source ~/.cargo/env
+rustup toolchain install nightly --component miri   # for tools/verify.sh
+#+end_src
+
+* 2. Sanity: correctness suite on the new host
+
+First run on this box only: bless the x86_64 asm snapshots (then rsync
+=crates/dragon-icc/asm/= back to the Mac so both triples are kept):
+
+#+begin_src sh
+cd ~/engine
+crates/dragon-icc/tools/check-asm.sh bless
+#+end_src
+
+Then the full gate — unit + integration suites, loom models, asm
+snapshots, miri:
+
+#+begin_src sh
+tools/verify.sh
+DRAGON_STRESS_MS=5000 cargo test --release --test torn_read --test arena_integrity  # 5 s soak
+#+end_src
+
+Everything must be green before numbers mean anything.
+
+* 3. First look: doctor + pick cores
+
+#+begin_src sh
+cargo run --release -p dragon-icc --bin icc-bench -- doctor
+lscpu -e     # CPU / CORE columns: pick 6 logical cpus on distinct physical
+             # cores, same socket, avoiding cpu0 and SMT siblings
+#+end_src
+
+Doctor should show =constant_tsc=true nonstop_tsc=true= (any modern Intel
+does). Note what =isolated cpus= and =governor= say.
+
+* 4. Quick pass (no retuning) — usable, some jitter
+
+#+begin_src sh
+sudo cpupower frequency-set -g performance   # or skip; doctor will tell
+DRAGON_PIN=2,3,4,5,6,7 cargo run --release -p dragon-icc --bin icc-bench -- all
+#+end_src
+
+Pin roles: =[0]= producer/publisher, =[1]= consumer/echo/first subscriber,
+=[2..]= extra fan-out subscribers (fan-out uses 1+4 = 5 cores; six covers
+everything).
+
+* 5. Exit-criteria pass (tuned) — the numbers that go in architecture.org
+
+One-time kernel args (adjust the cpu list to the chosen cores), then reboot:
+
+#+begin_example
+isolcpus=2-7 nohz_full=2-7 rcu_nocbs=2-7
+#+end_example
+
+Plus, per architecture.org D10: governor performance, SMT off
+(=echo off | sudo tee /sys/devices/system/cpu/smt/control=) or pin only one
+sibling per core, and steer IRQs off the isolated set. Then:
+
+#+begin_src sh
+cargo run --release -p dragon-icc --bin icc-bench -- doctor   # verify isolation visible
+DRAGON_PIN=2,3,4,5,6,7 cargo run --release -p dragon-icc --bin icc-bench -- all
+#+end_src
+
+* 6. What "pass" means (from architecture.org, M0)
+
+| Benchmark    | Criterion                                     |
+|--------------+-----------------------------------------------|
+| spsc-rtt     | one-way p50 < 100 ns (harness prints PASS/MISS) |
+| bcast-fanout | publish-cost p50 regression 0→4 subscribers < 10% (printed) |
+| spsc-tp      | no formal criterion; record M msgs/s          |
+| bcast-lat    | no formal criterion; record percentiles       |
+
+* 7. Record
+
+Paste the full output of doctor + all (both passes if you did both) back
+into the session; results land in architecture.org's M0 status note. Keep
+the raw output in =docs/bench-runs/= (dated file) for the regression
+history the roadmap's CI gates will eventually automate.

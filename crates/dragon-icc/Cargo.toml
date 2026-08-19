@@ -1,0 +1,23 @@
+[package]
+name = "dragon-icc"
+version = "0.1.0"
+edition = "2021"
+description = "Dragon engine M0: inter-core communication primitives — seqlock, SPSC ring, broadcast ring, snapshot store, cycle clock"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# none on the ICC hot path, on purpose: auditable in one sitting.
+# libc is Linux-only and used solely for sched_setaffinity (src/affinity.rs).
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[[bin]]
+name = "icc-bench"
+path = "src/bin/icc-bench.rs"
